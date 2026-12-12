@@ -1,0 +1,61 @@
+#!/bin/sh
+# Open a file or directory in an editor in a new tab of the focused cmux pane; the tab closes with the editor.
+#   cmux-tab-open PATH
+# Editor: `editor = <command>` in ~/.config/status/settings, else $VISUAL, else $EDITOR, else Neovim.
+set -eu
+
+fail() {
+  echo "cmux-tab-open: $*" >&2
+  exit 1
+}
+
+path=${1-}
+[ -n "$path" ] || { echo 'usage: cmux-tab-open PATH' >&2; exit 2; }
+
+case "$path" in
+  /*) ;;
+  *) path=$PWD/$path ;;
+esac
+
+cmux_bin=/Applications/cmux.app/Contents/Resources/bin/cmux
+[ -x "$cmux_bin" ] || cmux_bin=$(command -v cmux) || fail 'cmux is not installed'
+
+case "${XDG_CONFIG_HOME-}" in
+  /*) settings=$XDG_CONFIG_HOME/status/settings ;;
+  *) settings=${HOME-}/.config/status/settings ;;
+esac
+editor=
+if [ -r "$settings" ]; then
+  editor=$(sed -n 's/^[[:space:]]*editor[[:space:]]*=[[:space:]]*\([^[:space:]].*\)$/\1/p' "$settings" | sed 's/[[:space:]]*$//' | tail -n 1)
+fi
+editor=${editor:-${VISUAL:-${EDITOR:-nvim -n}}}
+
+# One word for any POSIX shell.
+shell_quote() {
+  printf "'"
+  printf '%s' "$1" | sed "s/'/'\\\\''/g"
+  printf "'"
+}
+
+# A JSON string; bytes above ASCII pass through as the UTF-8 they are.
+json_string() {
+  printf '%s' "$1" | LC_ALL=C awk '
+    BEGIN {
+      for (i = 1; i < 32; i++) escaped[sprintf("%c", i)] = sprintf("\\u%04x", i)
+      escaped["\""] = "\\\""; escaped["\\"] = "\\\\"
+      printf "\""
+    }
+    NR > 1 { printf "\\n" }
+    { for (i = 1; i <= length($0); i++) { c = substr($0, i, 1); printf "%s", c in escaped ? escaped[c] : c } }
+    END { printf "\"" }'
+}
+
+if [ -d "$path" ]; then
+  working_directory=$path
+else
+  working_directory=$(dirname "$path")
+fi
+command_text="$editor $(shell_quote "$path"); cmux close-surface --surface \"\$CMUX_SURFACE_ID\""
+initial_command="/bin/sh -lc $(shell_quote "$command_text")"
+payload="{\"type\":\"terminal\",\"working_directory\":$(json_string "$working_directory"),\"initial_command\":$(json_string "$initial_command"),\"focus\":true}"
+"$cmux_bin" rpc surface.create "$payload" >/dev/null || fail "cmux could not open a tab for $path"

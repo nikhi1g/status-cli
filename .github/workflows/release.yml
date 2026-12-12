@@ -1,0 +1,71 @@
+# A `v*` tag builds and tests the four platforms, then leaves a DRAFT release to review and publish.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: release-${{ github.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag is the version in Cargo.toml and the release notes
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+          if ! head -n 1 RELEASE_NOTES.md | grep -q "^# $GITHUB_REF_NAME: ."; then
+            echo "::error::RELEASE_NOTES.md must start with '# $GITHUB_REF_NAME: <title>'"
+            exit 1
+          fi
+
+  build:
+    needs: version
+    uses: ./.github/workflows/build.yml
+    with:
+      second_os: true
+
+  draft:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: status-*
+          merge-multiple: true
+          path: dist
+      - name: Checksums and formula
+        run: |
+          scripts/update-formula.sh dist "$RUNNER_TEMP/status-cli.rb"
+          cd dist
+          cat ./*.sha256 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title=$(sed -n '1s/^# //p' RELEASE_NOTES.md)
+          sed 1d RELEASE_NOTES.md > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "$title" --notes-file "$RUNNER_TEMP/notes.md" \
+            dist/*.tar.gz dist/SHA256SUMS
+      - name: Formula for the Homebrew tap
+        uses: actions/upload-artifact@v7
+        with:
+          name: status-cli.rb
+          path: ${{ runner.temp }}/status-cli.rb
+          if-no-files-found: error

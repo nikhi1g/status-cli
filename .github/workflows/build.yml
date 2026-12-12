@@ -1,0 +1,172 @@
+# Test, package and run the packaged binary on every supported platform. Used by ci and release.
+name: build
+
+on:
+  workflow_call:
+    inputs:
+      second_os:
+        description: Also run the packaged binaries on the previous OS version of each platform
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  platform:
+    name: ${{ matrix.target }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-26, target: aarch64-apple-darwin }
+          - { os: macos-26-intel, target: x86_64-apple-darwin }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Machine
+        run: |
+          uname -a
+          if command -v sw_vers; then sw_vers; else cat /etc/os-release; fi
+          git --version
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+          rustc -vV
+      - uses: actions/cache@v6
+        # A release is always a clean build.
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml', 'src/**', 'tests/**') }}
+          restore-keys: cargo-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Package
+        run: scripts/package.sh ${{ matrix.target }}
+      - name: Unpack
+        run: |
+          mkdir "$RUNNER_TEMP/package"
+          tar -xzvf dist/*.tar.gz -C "$RUNNER_TEMP/package"
+          file "$RUNNER_TEMP/package/status"
+          ls -l dist "$RUNNER_TEMP/package"
+          echo "VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: status-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+      # Every check from here on runs even when an earlier one failed: one run shows everything.
+      - name: Linux binary is static
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          file "$RUNNER_TEMP/package/status" | grep -E 'statically linked|static-pie linked'
+          (ldd "$RUNNER_TEMP/package/status" 2>&1 || true) | tee /dev/stderr | grep -E 'statically linked|not a dynamic executable'
+      - name: Packaged binary
+        if: ${{ !cancelled() }}
+        run: scripts/smoke.sh "$RUNNER_TEMP/package/status" "$VERSION"
+      - name: Packaged binary, live mode
+        if: ${{ !cancelled() }}
+        run: STATUS_SMOKE_BIN="$RUNNER_TEMP/package/status" cargo test --locked --test live_smoke -- --nocapture
+      - name: Packaged binary in containers
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          in_container() {
+            echo "=== $1: $2"
+            docker run --rm -v "$RUNNER_TEMP/package:/package:ro" -v "$PWD/scripts:/scripts:ro" "$1" sh -ec "$2"
+          }
+          smoke="sh /scripts/smoke.sh /package/status $VERSION"
+          in_container alpine:latest "cat /etc/os-release; $smoke"
+          in_container alpine:latest "apk add -q git; $smoke"
+          in_container debian:stable-slim "cat /etc/os-release; $smoke"
+          in_container debian:11-slim "cat /etc/os-release; $smoke"
+          in_container ubuntu:22.04 "cat /etc/os-release; $smoke"
+          in_container busybox:musl "$smoke"
+      - name: Source installer
+        if: ${{ !cancelled() }}
+        run: scripts/test-install.sh
+      - name: Installer
+        if: ${{ !cancelled() }}
+        run: |
+          (cd dist && cat ./*.sha256 > SHA256SUMS)
+          export HOME="$RUNNER_TEMP/home" STATUS_BASE_URL="file://$PWD/dist"
+          mkdir "$HOME"
+          sh scripts/get.sh | tee "$RUNNER_TEMP/get.log"
+          "$HOME/.local/bin/status" --version | grep -x "status $VERSION"
+          "$HOME/.local/bin/st" --version | grep -x "status $VERSION"
+          STATUS_VERSION="v$VERSION" sh scripts/get.sh | grep 'kept'
+          echo '--- an st that belongs to something else'
+          mkdir "$RUNNER_TEMP/other"
+          printf '#!/bin/sh\n' > "$RUNNER_TEMP/other/st"
+          chmod +x "$RUNNER_TEMP/other/st"
+          STATUS_INSTALL_DIR="$RUNNER_TEMP/clash" PATH="$RUNNER_TEMP/other:$PATH" sh scripts/get.sh | grep 'did not create st'
+          test ! -e "$RUNNER_TEMP/clash/st"
+          STATUS_INSTALL_DIR="$RUNNER_TEMP/other" sh scripts/get.sh | grep 'left .* alone'
+          test ! -L "$RUNNER_TEMP/other/st"
+          if [ "$RUNNER_OS" = Linux ]; then
+            echo '--- with the wget, tar and sha256sum of Alpine and BusyBox'
+            python3 -m http.server 8765 --bind 127.0.0.1 --directory dist >/dev/null 2>&1 &
+            server=$!
+            for image in alpine:latest busybox:musl; do
+              docker run --rm --network host -v "$PWD/scripts:/scripts:ro" -e STATUS_BASE_URL=http://127.0.0.1:8765 "$image" \
+                sh -ec 'for try in 1 2 3 4 5; do wget -q -O /dev/null "$STATUS_BASE_URL/SHA256SUMS" && break; sleep 1; done
+                  sh /scripts/get.sh; "$HOME/.local/bin/st" --version' | tee "$RUNNER_TEMP/container.log"
+              grep -x "status $VERSION" "$RUNNER_TEMP/container.log"
+            done
+            kill "$server"
+          fi
+          echo '--- a corrupted download'
+          mkdir "$RUNNER_TEMP/bad"
+          cp dist/* "$RUNNER_TEMP/bad/"
+          for archive in "$RUNNER_TEMP"/bad/*.tar.gz; do echo x >> "$archive"; done
+          if STATUS_BASE_URL="file://$RUNNER_TEMP/bad" STATUS_INSTALL_DIR="$RUNNER_TEMP/none" sh scripts/get.sh; then exit 1; fi
+          test ! -e "$RUNNER_TEMP/none/status"
+          rm dist/SHA256SUMS
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast
+
+  second-os:
+    name: ${{ matrix.target }} (${{ matrix.os }})
+    if: inputs.second_os
+    needs: platform
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: status-${{ matrix.target }}
+          path: dist
+      - name: Machine
+        run: |
+          uname -a
+          if command -v sw_vers; then sw_vers; else cat /etc/os-release; fi
+          git --version
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: The binary packaged on the newer OS
+        run: |
+          mkdir "$RUNNER_TEMP/package"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/package"
+          file "$RUNNER_TEMP/package/status"
+          scripts/smoke.sh "$RUNNER_TEMP/package/status"
+          STATUS_SMOKE_BIN="$RUNNER_TEMP/package/status" cargo test --locked --test live_smoke -- --nocapture
+      - name: Test
+        run: cargo test --locked --no-fail-fast

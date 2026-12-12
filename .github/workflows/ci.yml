@@ -1,0 +1,146 @@
+name: ci
+
+on:
+  push:
+    branches: [main, 'ci/**']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      second_os:
+        description: Also test macOS 15 and Ubuntu 22.04
+        type: boolean
+        default: true
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Shell scripts
+        run: |
+          for script in install.sh cmux-tab-open scripts/*.sh; do sh -n "$script"; done
+          shellcheck install.sh cmux-tab-open scripts/*.sh
+      - name: Minimum supported Rust
+        run: |
+          rust=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$rust" --profile minimal --no-self-update
+          cargo "+$rust" check --locked --tests
+
+  alpine:
+    name: cargo test on Alpine (musl)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src -e CARGO_TARGET_DIR=/tmp/target rust:alpine sh -ec '
+            apk add -q git procps musl-dev
+            cat /etc/os-release; rustc -vV; git --version; ps --version
+            cargo test --locked --no-fail-fast'
+
+  old-git:
+    name: Git older than 2.36 (${{ matrix.image }})
+    needs: build
+    # A failing unit test does not hide what the package does.
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:22.04', 'debian:11-slim']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: status-x86_64-unknown-linux-musl
+          path: dist
+      - name: Packaged binary
+        run: |
+          mkdir package
+          tar -xzf dist/*.tar.gz -C package
+          docker run --rm -v "$PWD:/src:ro" ${{ matrix.image }} sh -ec '
+            packages() { apt-get -qq update && apt-get -qq install -y --no-install-recommends git procps >/dev/null; }
+            # Debian 11 is past its support: its security packages have moved to the archive.
+            packages || {
+              echo "deb http://deb.debian.org/debian bullseye main" >/etc/apt/sources.list
+              echo "deb [check-valid-until=no] http://archive.debian.org/debian-security bullseye-security main" >>/etc/apt/sources.list
+              packages
+            }
+            git --version
+            sh /src/scripts/smoke.sh /src/package/status'
+
+  musl-startup:
+    name: musl against glibc startup
+    if: inputs.second_os || endsWith(github.ref, '-full')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Measure
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl x86_64-unknown-linux-gnu
+          for target in x86_64-unknown-linux-musl x86_64-unknown-linux-gnu; do
+            cargo build --release --locked --target "$target"
+          done
+          root=$PWD/target
+          ls -l "$root"/x86_64-unknown-linux-*/release/status
+          mkdir "$RUNNER_TEMP/plain" "$RUNNER_TEMP/repo"
+          for i in $(seq 200); do seq "$i" > "$RUNNER_TEMP/plain/file$i.txt"; done
+          cp "$RUNNER_TEMP"/plain/* "$RUNNER_TEMP/repo/"
+          git -C "$RUNNER_TEMP/repo" init -q
+          git -C "$RUNNER_TEMP/repo" add .
+          TIMEFORMAT='%3R s for 300 runs (user %3U, system %3S)'
+          for round in 1 2 3; do
+            for directory in plain repo; do
+              for libc in musl gnu; do
+                binary=$root/x86_64-unknown-linux-$libc/release/status
+                echo -n "round $round, $directory, $libc: "
+                time (for i in $(seq 300); do "$binary" "$RUNNER_TEMP/$directory" >/dev/null; done)
+              done
+            done
+          done 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      # ci/**-full branches run it too: workflow_dispatch needs the workflow on the default branch.
+      second_os: ${{ inputs.second_os || endsWith(github.ref, '-full') }}
+
+  formula:
+    name: formula (${{ matrix.os }}${{ matrix.st && ', st installed' || '' }})
+    needs: build
+    # A failing unit test does not hide what the package does.
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-26 }
+          - { os: macos-26-intel }
+          - { os: ubuntu-24.04 }
+          - { os: ubuntu-24.04, st: --with-st }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: status-*
+          merge-multiple: true
+          path: dist
+      - name: Install, test, style, audit
+        run: |
+          if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"; fi
+          scripts/test-formula.sh dist ${{ matrix.st }}

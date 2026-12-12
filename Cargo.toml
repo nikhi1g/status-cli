@@ -1,0 +1,17 @@
+[package]
+name = "status"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Fast directory, Git and worktree status for the terminal, with a live view"
+license = "MIT"
+repository = "https://github.com/nikhi1g/status-cli"
+publish = false
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+
+[dependencies]
+unicode-width = { version = "0.2.2", default-features = false }
